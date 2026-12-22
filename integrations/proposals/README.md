@@ -98,7 +98,8 @@ remove_packs(store)
 - **Install** reads both files, checks them against the sizes and hashes in local_menu.py, and only then touches the store. It writes the checked bytes to a temporary folder, checks the copy and renames it into place. Any other file in the source folder is ignored. A failed install raises `ValueError` or `OSError`.
 - **Update** means running a release of this code that pins a different pack and installing that pack. Each pack has its own folder, so a rejected or interrupted update leaves the previous one intact, and returning to the previous release finds its pack again. The new release cannot use the old pack; until its own pack is installed, `installed_pack` returns `None`.
 - **Repair** is an ordinary install over a damaged pack. The damaged folder is replaced only after a verified copy is ready.
-- **Remove** deletes all managed packs and temporary folders, and keeps the store folder and everything else in it. It can be repeated. If a managed folder is a link or contains an unexpected file, it raises `ValueError` before deleting anything, so that a person can look.
+- **Remove** deletes all managed packs and temporary folders, and keeps the store folder, its lock file and everything else in it. It can be repeated. If a managed folder is a link or contains an unexpected file, it raises `ValueError` before deleting anything, so that a person can look.
+- **Overlap** is safe between threads and processes on one machine. Each of the three functions holds an exclusive lock on `menu-pack.lock` in the store, so a check never sees a half-finished change and no call deletes the temporary folder of a running install. A call waits up to 30 seconds and then raises `TimeoutError`, which is an `OSError`, without changing any pack. If the lock cannot be taken for another reason, the call also fails; nothing runs unlocked. The operating system releases the lock when its holder exits or is killed, so there is no stale lock to clear.
 
 Treat any exception from these functions as "no local suggestions" and leave ordinary menu search available.
 
@@ -106,7 +107,11 @@ Treat any exception from these functions as "no local suggestions" and leave ord
 
 - A pack cannot be changed without changing the code. This is deliberate: a hash supplied beside a file detects damage but does not show who made it.
 - Hashes show that the files are the expected ones. They do not show that the model gives good suggestions, or that the native libraries that read it are free of faults.
-- Run one install or removal at a time for each store. There is no lock. Overlapping calls can make one another fail or remove a pack just installed, but cannot make an altered pack pass the check in `LocalMenu`.
+- Do not delete `menu-pack.lock` while the application runs. On Linux and macOS a running call and a new one could then lock different files. The lock binds only code that uses it: an earlier release of this module or another program ignores it.
+- The store must be on a local disk that supports file locks. Network and synchronised folders are untested and may not exclude other machines.
+- `installed_pack` also needs write access to the store, to open the lock file. The file is private to the account that created it, so accounts cannot share a store on Linux or macOS.
+- The lock is held only during each call. A removal can run between `installed_pack` and `LocalMenu`; `LocalMenu` then raises an error, because it checks the files again. On Windows, a removal or repair can fail while `LocalMenu` is reading the files, and can be retried.
+- The calls block, and waiting calls are not served in order. In a user interface, make them from a background thread. A process forked during a call can keep the lock if its parent is killed; other calls then time out until it exits.
 - Old packs stay until `remove_packs` is called, at about 23 MB each. An update therefore needs room for both packs, and an install holds one pack in memory.
 - A process killed during installation can leave a temporary folder. The next install or removal deletes it. If it is killed at the moment of a repair, the damaged pack may be gone and must be installed again.
 - After a power failure a new pack may be missing or incomplete, depending on the disk. It is then reported as not installed.

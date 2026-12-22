@@ -3,6 +3,8 @@
 Each pack lives in its own folder, named after the pinned sizes and hashes.
 There is no "active" pointer to corrupt: the active pack is the folder that the
 running code names, and a different pack never shares its files.
+
+The public functions hold one lock per store, so they never overlap.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from . import local_menu
+from .store_lock import exclusive
 
 _PACK = "menu-pack-"
 _TEMP = "menu-pack-tmp-"
@@ -62,11 +65,17 @@ def _discard_quietly(folder: Path) -> None:
         pass
 
 
-def _managed(store: Path) -> list[Path]:
+def _store_exists(store: Path) -> bool:
+    """Only a missing store counts as empty. An unreadable one is an error."""
     try:
-        return sorted(p for p in store.iterdir() if _MANAGED.fullmatch(p.name))
+        os.stat(store)
     except FileNotFoundError:
-        return []
+        return False
+    return True
+
+
+def _managed(store: Path) -> list[Path]:
+    return sorted(p for p in store.iterdir() if _MANAGED.fullmatch(p.name))
 
 
 def _is_intact(folder: Path) -> bool:
@@ -81,9 +90,15 @@ def _is_intact(folder: Path) -> bool:
 
 
 def installed_pack(store: Path) -> Path | None:
-    """The folder to give LocalMenu, or None if no intact pack is installed."""
+    """The folder to give LocalMenu, or None if no intact pack is installed.
+
+    Raises OSError if the store is busy, or cannot be locked or read.
+    """
+    if not _store_exists(store):
+        return None
     folder = _pack_path(store)
-    return folder if _is_intact(folder) else None
+    with exclusive(store):
+        return folder if _is_intact(folder) else None
 
 
 def install_pack(source: Path, store: Path) -> Path:
@@ -100,6 +115,12 @@ def install_pack(source: Path, store: Path) -> Path:
         contents[name] = local_menu._verified(source / name, *pin)
 
     store.mkdir(parents=True, exist_ok=True)
+    with exclusive(store):
+        return _install_verified(contents, store)
+
+
+def _install_verified(contents: dict[str, bytes], store: Path) -> Path:
+    """Needs the lock: with it, every temporary folder found is abandoned."""
     for leftover in _managed(store):
         if leftover.name.startswith(_TEMP):
             _discard_quietly(leftover)
@@ -143,8 +164,11 @@ def remove_packs(store: Path) -> None:
     Other files in store, and store itself, are kept. If any managed folder
     holds something unexpected, raises ValueError before removing anything.
     """
-    folders = _managed(store)
-    for folder in folders:
-        _require_removable(folder)
-    for folder in folders:
-        _discard(folder)
+    if not _store_exists(store):
+        return
+    with exclusive(store):
+        folders = _managed(store)
+        for folder in folders:
+            _require_removable(folder)
+        for folder in folders:
+            _discard(folder)

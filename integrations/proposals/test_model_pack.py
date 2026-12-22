@@ -9,6 +9,7 @@ from unittest import mock
 
 from . import local_menu, model_pack
 from .model_pack import install_pack, installed_pack, remove_packs
+from .store_lock import LOCK_NAME
 
 FIRST = {"tokenizer.json": b"tokenizer one", "model.onnx": b"weights one"}
 SECOND = {"tokenizer.json": b"tokenizer two", "model.onnx": b"weights two"}
@@ -50,6 +51,10 @@ class ModelPackTest(unittest.TestCase):
         self.assertIsNotNone(folder)
         self.assertEqual(snapshot(folder), files)
 
+    def assert_store_holds(self, *names):
+        """Exactly these entries and the lock file."""
+        self.assertEqual({p.name for p in self.store.iterdir()}, {*names, LOCK_NAME})
+
     def test_install_copies_only_pinned_files_and_survives_source_removal(self):
         write(self.source, {"setup.py": b"raise SystemExit", "notes.txt": b"x"})
         folder = install_pack(self.source, self.store)
@@ -57,7 +62,7 @@ class ModelPackTest(unittest.TestCase):
             path.unlink()
         self.assertEqual(folder, installed_pack(self.store))
         self.assert_intact(FIRST)
-        self.assertEqual(list(self.store.iterdir()), [folder])
+        self.assert_store_holds(folder.name)
 
     def test_missing_store_has_no_pack_and_is_not_created(self):
         self.assertIsNone(installed_pack(self.store))
@@ -142,13 +147,13 @@ class ModelPackTest(unittest.TestCase):
                                str(Path(__file__).resolve().parents[1]),
                                str(second), str(self.store)], timeout=60)
         self.assertEqual(done.returncode, 9)
-        self.assertEqual(len(list(self.store.iterdir())), 2)
+        self.assertEqual(len(list(self.store.iterdir())), 3)  # two folders, the lock
         self.assert_intact(FIRST)
         self.use(SECOND)
         self.assertIsNone(installed_pack(self.store))
         install_pack(second, self.store)
         self.assert_intact(SECOND)
-        self.assertEqual(len(list(self.store.iterdir())), 2)
+        self.assertEqual(len(list(self.store.iterdir())), 3)  # two folders, the lock
         self.use(FIRST)
         self.assert_intact(FIRST)
 
@@ -164,7 +169,7 @@ class ModelPackTest(unittest.TestCase):
             self.assertIsNone(installed_pack(self.store))
             install_pack(self.source, self.store)
             self.assert_intact(FIRST)
-            self.assertEqual(list(self.store.iterdir()), [folder])
+            self.assert_store_holds(folder.name)
 
     def test_failed_repair_puts_the_existing_folder_back(self):
         folder = install_pack(self.source, self.store)
@@ -212,7 +217,7 @@ class ModelPackTest(unittest.TestCase):
             self.assertIsNone(installed_pack(self.store))
             self.assertEqual(snapshot(self.store), {
                 "menu-pack-notes": None, "menu-pack-notes/model.onnx": b"keep",
-                "settings.json": b"keep"})
+                "settings.json": b"keep", LOCK_NAME: b""})
         self.assertTrue((self.source / "model.onnx").exists())
 
     def test_unexpected_content_blocks_removal_and_repair_without_changes(self):
@@ -237,7 +242,7 @@ class ModelPackTest(unittest.TestCase):
                 remove_packs(self.store)
         self.assertIsNone(installed_pack(self.store))
         remove_packs(self.store)
-        self.assertEqual(list(self.store.iterdir()), [])
+        self.assert_store_holds()
 
     def test_linked_folder_is_never_followed_for_deletion(self):
         folder = install_pack(self.source, self.store)
