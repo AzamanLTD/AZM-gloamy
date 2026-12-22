@@ -26,6 +26,23 @@ class LocalMenuTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             BasicMenu([])
 
+    def test_missing_pack_falls_back_to_the_same_safeguards(self):
+        names = ["Low carbohydrate lasagne", "Beef lasagne", "Beef lasagne with salad"]
+        def ask(menu, query, available=None):
+            raw = json.dumps({"version": 1, "kind": "menu_lookup", "query": query})
+            return menu.suggest(raw, available=available)
+        with tempfile.TemporaryDirectory() as folder:
+            menu = open_menu(Path(folder), names) or BasicMenu(names)
+        self.assertIsInstance(menu, BasicMenu)
+        self.assertEqual(ask(menu, "beef lasagne"), (1, 2))
+        self.assertEqual(ask(menu, "lasagne", {0, 2}), (2,))
+        self.assertEqual(ask(menu, "beef lasagne", {0, 2}), ())
+        self.assertEqual(ask(menu, "beef lasagne", set()), ())
+        for query in ("carbohydrate lasagne", "low carbohydrate lasagne", "lower carb lasagne"):
+            self.assertEqual(ask(menu, query), ())
+        with self.assertRaises(ProposalRejected):
+            ask(menu, "beef lasagne 50 GHS")
+
     def test_refuses_an_unverified_pack_before_loading(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)

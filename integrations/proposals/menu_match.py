@@ -16,8 +16,13 @@ MAX_MATCHES = 3
 # A shorter word is too close to other food words to correct.
 _MIN_CORRECTED = 5
 
+# "Low carb", "lower-carbohydrate", "low in carbs", "lowcarb". Written once, so a
+# dish name and a request are always read in the same way.
+_REDUCED = (r"(?:zero|0|low(?:er|est)?|reduced|less|fewer|light|lite|half) ?(?:(?:in|net) )?"
+            r"(?:carb(?:ohydrate)?s?|sugars?|fats?|cal(?:orie)?s?|salt|sodium|alcohol|"
+            r"gluten|lactose|dairy|cholesterol|caffeine)")
 _NEGATION = (r"no|not|non|never|without|sans|minus|except|free|\w+free|"
-             r"(?!(?:bone|skin|seed)less\b)\w*less|(?:zero|low|reduced) (?:sugar|fat|alcohol|carbs?|calories?|salt|sodium)")
+             r"(?!(?:bone|skin|seed)less\b)\w*less|" + _REDUCED)
 _NEGATED = re.compile(
     rf"\b(?:{_NEGATION}|hold|omit(?:s|ted)?|removed|mock|imitation|faux)\b")
 # Incomplete on purpose: the unexplained-word rule covers the rest, so a word
@@ -25,8 +30,7 @@ _NEGATED = re.compile(
 _RESTRICTED = re.compile(
     rf"\b(?:{_NEGATION}|avoid|exclud\w+|dont|cant|cannot|allerg\w*|intoleran\w*|"
     r"lactose|co?eliacs?|diabetics?|pregnan\w*|vegans?|vegetarians?|veggies?|"
-    r"pescatarians?|plant based|halal|kosher|keto|healthy|safe|contains?|"
-    r"(?:low|reduced) (?:fat|sugar|salt|sodium|carbs?|calorie))\b")
+    r"pescatarians?|plant based|halal|kosher|keto|healthy|safe|contains?)\b")
 _REQUEST = re.compile(
     r"(?:(?:please|hello|hi) )?(?:"
     r"(?:(?:i|we) (?:want|need|would like)|(?:id|wed) like)(?: to (?:order|have|get|try))?|"

@@ -83,6 +83,31 @@ class MenuWordsTest(unittest.TestCase):
         self.assert_declines([
             "cheese burger", "dairy ice cream", "egg cake", "sugar cola", "crab roll"])
 
+    def test_find_treats_every_reduced_claim_as_a_restriction(self):
+        for claim, food in (
+            ("Low carb", "carb"), ("Low-carb", "carbs"), ("Lowcarb", "carb"),
+            ("Lower carb", "carb"), ("Lowest carb", "carb"), ("Fewer carbs", "carbs"),
+            ("Low carbohydrate", "carbohydrate"), ("Reduced-carbohydrates", "carbohydrate"),
+            ("Zero carbohydrate", "carbohydrate"), ("0 carb", "carb"), ("Light carb", "carb"),
+            ("Low in carbs", "carb"), ("Low net carb", "carb"), ("Very low carb", "carb"),
+            ("Low cal", "cal"), ("Low calories", "calorie"), ("Low gluten", "gluten"),
+            ("Low dairy", "dairy"), ("Low lactose", "lactose"), ("Half sugar", "sugar"),
+        ):
+            with self.subTest(claim=claim):
+                menu = MenuWords([f"{claim} lasagne", "Beef lasagne"])
+                self.assertEqual(menu.find(f"{food} lasagne"), ((), ()))
+                self.assertEqual(menu.find(f"{claim} lasagne"), ((), ()))
+                self.assertEqual(menu.find("lasagne"), ((), (1,)))
+                # The claim is also declined if the menu never makes it.
+                self.assertEqual(MenuWords(["Lasagne"]).find(f"{claim} lasagne"), ((), ()))
+
+    def test_find_keeps_dishes_whose_names_only_resemble_a_reduced_claim(self):
+        for name in ("Light soup", "Half chicken", "Salt and pepper squid", "Sugar doughnut",
+                     "Slow roast lamb", "Carbonara", "Yellow curry", "Light calamari",
+                     "Cauliflower fritters", "Flower salt caramel"):
+            with self.subTest(name=name):
+                self.assertEqual(MenuWords([name]).find(name.lower()), ((0,), ()))
+
     def test_find_limits_results_to_available_positions(self):
         self.assertEqual(self.names("sandwich", {4}), ["Tuna sandwich"])
         self.assertEqual(self.names("sandwich", ()), [])
