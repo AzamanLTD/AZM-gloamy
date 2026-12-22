@@ -4,12 +4,28 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from .local_menu import LocalMenu
+from .local_menu import BasicMenu, LocalMenu
 from .model_pack import install_pack, installed_pack, open_menu, remove_packs
 from .proposal_validator import ProposalRejected
 
 
 class LocalMenuTest(unittest.TestCase):
+    def test_offline_without_model(self):
+        names = ["Chicken fried rice", "Fried rice", "Low carb lasagne", "Dairy milk shake"]
+        menu = BasicMenu(names)
+        def ask(q, available=None):
+            return menu.suggest(json.dumps({"kind":"menu_lookup","query":q,"version":1}), available)
+        self.assertEqual(ask("fried rice"), (1, 0))
+        self.assertEqual(ask("fried rice", {0}), ())
+        self.assertEqual(ask("milk"), ())
+        self.assertEqual(ask("carb lasagne"), ())
+        self.assertEqual(ask("milk shake"), (3,))
+        self.assertEqual(ask("no chicken"), ())
+        with self.assertRaises(ProposalRejected):
+            menu.suggest("{}")
+        with self.assertRaises(ValueError):
+            BasicMenu([])
+
     def test_refuses_an_unverified_pack_before_loading(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
@@ -33,6 +49,13 @@ class LocalMenuTest(unittest.TestCase):
         direct = LocalMenu(active, names)
         menu = open_menu(store, names)
         self.assertTrue((menu._menu == direct._menu).all())
+        dishes = ["Chicken fried rice", "Fried rice", "Beef fried rice", "Peanut stew"]
+        basic = BasicMenu(dishes)
+        ranked = LocalMenu(active, dishes)
+        for query in ("fried rice", "rice", "no peanuts", "chikcen rice", "peanut allergy"):
+            raw = json.dumps({"version": 1, "kind": "menu_lookup", "query": query})
+            for stock in (None, set(), {0, 2}, {1, 2}):
+                self.assertCountEqual(basic.suggest(raw, stock), ranked.suggest(raw, stock))
         remove_packs(store)
         self.assertIsNone(installed_pack(store))
         # A session already loaded into memory stays usable after removal.
@@ -46,6 +69,9 @@ class LocalMenuTest(unittest.TestCase):
         for query in ("no peanuts", "peanut allergy", "without chicken",
                       "nut free", "vegetarian chicken", "avoid fish"):
             self.assertEqual(ask(query), ())
+        lookup = '{"version":1,"kind":"menu_lookup","query":"fried rice"}'
+        self.assertEqual(menu.suggest(lookup, available={0, 1}), (0,))
+        self.assertEqual(menu.suggest(lookup, available={1}), ())
         with self.assertRaises(ProposalRejected):
             ask("send 50 GHS")
         with self.assertRaises(ValueError):
