@@ -1,10 +1,11 @@
-"""Offline install, lookup and removal of the pack pinned in local_menu.
+"""Offline install, lookup, opening and removal of the pack pinned in local_menu.
 
 Each pack lives in its own folder, named after the pinned sizes and hashes.
 There is no "active" pointer to corrupt: the active pack is the folder that the
 running code names, and a different pack never shares its files.
 
-The public functions hold one lock per store, so they never overlap.
+The public functions use one lock per store, so their file access never
+overlaps. open_menu releases it before it parses or runs the model.
 """
 
 from __future__ import annotations
@@ -13,8 +14,10 @@ import os
 import re
 import secrets
 import stat
+import time
 from hashlib import sha256
 from pathlib import Path
+from typing import Sequence
 
 from . import local_menu
 from .store_lock import exclusive
@@ -47,11 +50,24 @@ def _require_removable(folder: Path) -> None:
                 raise ValueError(f"Unexpected content in {folder.name}")
 
 
+def _rename(source: Path, destination: Path) -> None:
+    """Allow short-lived Windows directory handles to close under the lock."""
+    for delay in (0.01, 0.03, 0.09, 0.27):
+        try:
+            os.rename(source, destination)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
+    os.rename(source, destination)
+
+
 def _discard(folder: Path) -> None:
     """Rename first, so an interrupted deletion never leaves half a pack."""
     _require_removable(folder)
     doomed = _temp_path(folder.parent)
-    os.rename(folder, doomed)
+    _rename(folder, doomed)
     for name in local_menu.PACK_FILES:
         (doomed / name).unlink(missing_ok=True)
     doomed.rmdir()
@@ -78,27 +94,51 @@ def _managed(store: Path) -> list[Path]:
     return sorted(p for p in store.iterdir() if _MANAGED.fullmatch(p.name))
 
 
-def _is_intact(folder: Path) -> bool:
-    """False means missing or altered. Other read errors are raised, because a
+def _read_intact(folder: Path) -> dict[str, bytes] | None:
+    """None means missing or altered. Other read errors are raised, because a
     pack that is merely locked or unreadable must not be treated as damaged."""
     try:
-        for name, pin in local_menu.PACK_FILES.items():
-            local_menu._verified(folder / name, *pin)
+        return local_menu.read_pack(folder)
     except (FileNotFoundError, ValueError):
-        return False
-    return True
+        return None
+
+
+def _is_intact(folder: Path) -> bool:
+    return _read_intact(folder) is not None
 
 
 def installed_pack(store: Path) -> Path | None:
-    """The folder to give LocalMenu, or None if no intact pack is installed.
+    """The folder of the installed pack, or None if no intact pack is installed.
 
-    Raises OSError if the store is busy, or cannot be locked or read.
+    The answer can be out of date as soon as it is returned. Use open_menu to
+    load the pack. Raises OSError if the store is busy, or cannot be locked or read.
     """
     if not _store_exists(store):
         return None
     folder = _pack_path(store)
     with exclusive(store):
         return folder if _is_intact(folder) else None
+
+
+def open_menu(store: Path, names: Sequence[str]) -> local_menu.LocalMenu | None:
+    """Load the installed pack, or return None if no intact pack is installed.
+
+    Both files are read and checked under one lock, then parsed from memory
+    after it is released. A removal or repair therefore happens entirely before
+    or after the read, and never waits for the model.
+
+    Raises ValueError for an invalid menu, and OSError if the store is busy or
+    cannot be locked or read. Errors from the model libraries, including
+    ImportError if one is missing, are passed on.
+    """
+    names = local_menu.checked_names(names)
+    if not _store_exists(store):
+        return None
+    with exclusive(store):
+        contents = _read_intact(_pack_path(store))
+    if contents is None:
+        return None
+    return local_menu.LocalMenu._from_verified(contents, names)
 
 
 def install_pack(source: Path, store: Path) -> Path:
@@ -143,12 +183,12 @@ def _install_verified(contents: dict[str, bytes], store: Path) -> Path:
         if os.path.lexists(target):
             _require_removable(target)
             damaged = _temp_path(store)
-            os.rename(target, damaged)
+            _rename(target, damaged)
         try:
-            os.rename(staged, target)
+            _rename(staged, target)
         except OSError:
             if damaged is not None:
-                os.rename(damaged, target)
+                _rename(damaged, target)
             raise
     except BaseException:
         _discard_quietly(staged)

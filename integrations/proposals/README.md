@@ -83,23 +83,22 @@ The separate model_pack module keeps the pack used by local_menu in a folder tha
 ```python
 from pathlib import Path
 
-from proposals.local_menu import LocalMenu
-from proposals.model_pack import install_pack, installed_pack, remove_packs
+from proposals.model_pack import install_pack, open_menu, remove_packs
 
 store = Path("application-data/menu-packs")
 install_pack(Path("local-folder-with-the-pack"), store)  # raises if unusable
 
-folder = installed_pack(store)
-menu = LocalMenu(folder, dish_names) if folder else None  # None: ordinary search
+menu = open_menu(store, dish_names)  # None: not installed, use ordinary search
 
 remove_packs(store)
 ```
 
 - **Install** reads both files, checks them against the sizes and hashes in local_menu.py, and only then touches the store. It writes the checked bytes to a temporary folder, checks the copy and renames it into place. Any other file in the source folder is ignored. A failed install raises `ValueError` or `OSError`.
-- **Update** means running a release of this code that pins a different pack and installing that pack. Each pack has its own folder, so a rejected or interrupted update leaves the previous one intact, and returning to the previous release finds its pack again. The new release cannot use the old pack; until its own pack is installed, `installed_pack` returns `None`.
+- **Open** reads and checks both files under one lock, releases it, and only then parses the checked bytes and encodes the menu. A removal or repair on another thread or process happens entirely before or after the read, and never waits for the model. `open_menu` returns `None` if no intact pack is installed, and raises `ValueError` for an invalid list of dish names.
+- **Update** means running a release of this code that pins a different pack and installing that pack. Each pack has its own folder, so a rejected or interrupted update leaves the previous one intact, and returning to the previous release finds its pack again. The new release cannot use the old pack; until its own pack is installed, `installed_pack` and `open_menu` return `None`.
 - **Repair** is an ordinary install over a damaged pack. The damaged folder is replaced only after a verified copy is ready.
 - **Remove** deletes all managed packs and temporary folders, and keeps the store folder, its lock file and everything else in it. It can be repeated. If a managed folder is a link or contains an unexpected file, it raises `ValueError` before deleting anything, so that a person can look.
-- **Overlap** is safe between threads and processes on one machine. Each of the three functions holds an exclusive lock on `menu-pack.lock` in the store, so a check never sees a half-finished change and no call deletes the temporary folder of a running install. A call waits up to 30 seconds and then raises `TimeoutError`, which is an `OSError`, without changing any pack. If the lock cannot be taken for another reason, the call also fails; nothing runs unlocked. The operating system releases the lock when its holder exits or is killed, so there is no stale lock to clear.
+- **Overlap** is safe between threads and processes on one machine. Each function holds an exclusive lock on `menu-pack.lock` in the store while it uses the pack files, so a check never sees a half-finished change and no call deletes the temporary folder of a running install. A call waits up to 30 seconds and then raises `TimeoutError`, which is an `OSError`, without changing any pack. If the lock cannot be taken for another reason, the call also fails; nothing runs unlocked. The operating system releases the lock when its holder exits or is killed, so there is no stale lock to clear.
 
 Treat any exception from these functions as "no local suggestions" and leave ordinary menu search available.
 
@@ -109,8 +108,11 @@ Treat any exception from these functions as "no local suggestions" and leave ord
 - Hashes show that the files are the expected ones. They do not show that the model gives good suggestions, or that the native libraries that read it are free of faults.
 - Do not delete `menu-pack.lock` while the application runs. On Linux and macOS a running call and a new one could then lock different files. The lock binds only code that uses it: an earlier release of this module or another program ignores it.
 - The store must be on a local disk that supports file locks. Network and synchronised folders are untested and may not exclude other machines.
-- `installed_pack` also needs write access to the store, to open the lock file. The file is private to the account that created it, so accounts cannot share a store on Linux or macOS.
-- The lock is held only during each call. A removal can run between `installed_pack` and `LocalMenu`; `LocalMenu` then raises an error, because it checks the files again. On Windows, a removal or repair can fail while `LocalMenu` is reading the files, and can be retried.
+- `installed_pack` and `open_menu` also need write access to the store, to open the lock file. The file is private to the account that created it, so accounts cannot share a store on Linux or macOS.
+- `installed_pack` reports the state at one moment; use it for a status display, not to load a menu. A removal can run between it and `LocalMenu(folder, ...)`, which takes no lock. `LocalMenu` then raises an error, because it checks the files itself, and on Windows its reading can make a removal or repair fail. `open_menu` has neither problem.
+- `open_menu` can return a menu whose pack was removed while it was loading. Removal frees disk space; it does not withdraw a menu from memory. If removal means that suggestions are switched off, the application must also discard its menus.
+- `open_menu` reads and hashes about 23 MB while it holds the lock, on every call. Keep the menu it returns instead of opening it for every search.
+- `open_menu` also passes on errors from the model libraries, including `ImportError` if one is not installed. The pack stays installed, so opening it again is likely to fail in the same way.
 - The calls block, and waiting calls are not served in order. In a user interface, make them from a background thread. A process forked during a call can keep the lock if its parent is killed; other calls then time out until it exits.
 - Old packs stay until `remove_packs` is called, at about 23 MB each. An update therefore needs room for both packs, and an install holds one pack in memory.
 - A process killed during installation can leave a temporary folder. The next install or removal deletes it. If it is killed at the moment of a repair, the damaged pack may be gone and must be installed again.

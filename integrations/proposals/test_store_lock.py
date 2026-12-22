@@ -12,8 +12,9 @@ from pathlib import Path
 from unittest import mock
 
 from . import local_menu, model_pack, store_lock
-from .model_pack import install_pack, installed_pack, remove_packs
+from .model_pack import install_pack, installed_pack, open_menu, remove_packs
 from .store_lock import LOCK_NAME, exclusive
+from .test_model_pack import fake_libraries
 
 PACK = {"tokenizer.json": b"tokenizer" * 1_000, "model.onnx": b"weights" * 40_000}
 PINS = {name: (len(data), sha256(data).hexdigest()) for name, data in PACK.items()}
@@ -39,7 +40,7 @@ def _worker(actions, source, store, start, results):
         try:
             results.put((action, _run(action, source, store), None))
         except BaseException as error:
-            results.put((action, None, repr(error)))
+            results.put((action, None, (repr(error), getattr(error, "filename", None), getattr(error, "winerror", None))))
 
 
 def _paused_worker(action, step, source, store, reached, resume, results):
@@ -162,6 +163,48 @@ class StoreLockTest(unittest.TestCase):
                 else:
                     self.assertEqual(outcome, [installed])
                     self.assert_only_an_intact_pack()
+
+    def test_open_menu_waits_for_a_running_repair_or_removal(self):
+        # Both workers stop after the old folder has been moved away.
+        for action, step in (("install", "rename"), ("remove", "unlink")):
+            with self.subTest(action):
+                folder = install_pack(self.source, self.store)
+                if action == "install":
+                    (folder / "model.onnx").write_bytes(b"damaged")
+                _, resume = self.start_paused(action, step)
+                self.assertFalse(folder.exists())
+                try_lock = store_lock._try_lock
+                refusals = []
+
+                def report(descriptor):
+                    taken = try_lock(descriptor)
+                    if not taken:
+                        refusals.append(descriptor)
+                        resume.set()
+                    return taken
+
+                with (mock.patch.object(store_lock, "_try_lock", report),
+                      fake_libraries() as parsed):
+                    menu = open_menu(self.store, ["Rice"])
+                self.assertTrue(refusals)
+                self.assertEqual([r[2] for r in self.collect(1)], [None])
+                self.assertEqual(menu is not None, action == "install")
+                self.assertEqual(parsed, PACK if action == "install" else {})
+
+    def test_open_menu_among_many_changes_is_complete_or_none(self):
+        install_pack(self.source, self.store)
+        start = CONTEXT.Event()
+        workers = [self.start(_worker, ["remove", "install"] * 15, self.source,
+                              self.store, start, self.results) for _ in range(3)]
+        start.set()
+        while any(worker.is_alive() for worker in workers) and self.results.empty():
+            time.sleep(0.001)
+        for _ in range(60):
+            with fake_libraries() as parsed:
+                menu = open_menu(self.store, ["Rice"])
+            self.assertEqual(parsed, {} if menu is None else PACK)
+        outcomes = self.collect(90)
+        self.assertEqual([o for o in outcomes if o[2] is not None], [])
 
     def test_killed_holder_releases_the_lock_and_is_cleaned_up(self):
         cases = {
