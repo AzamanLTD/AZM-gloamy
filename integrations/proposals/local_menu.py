@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import re
 from hashlib import sha256
 from pathlib import Path
-from typing import Sequence
+from typing import Collection, Sequence
 
+from .menu_match import MenuWords
 from .proposal_validator import MenuLookup, parse_proposal
 
 # The only pack this code accepts: file name -> (size in bytes, SHA-256).
@@ -40,6 +40,26 @@ def checked_names(names: Sequence[str]) -> tuple[str, ...]:
     return names
 
 
+def _candidates(words, raw, available):
+    proposal = parse_proposal(raw)
+    if not isinstance(proposal, MenuLookup):
+        raise ValueError("Only menu lookups are accepted")
+    exact, wider = words.find(proposal.query, available)
+    return proposal, exact, wider
+
+
+class BasicMenu:
+    """Use published menu order when no optional ranking pack is available."""
+
+    def __init__(self, names: Sequence[str]):
+        self._words = MenuWords(checked_names(names))
+
+    def suggest(self, raw: str | bytes,
+                available: Collection[int] | None = None) -> tuple[int, ...]:
+        _, exact, wider = _candidates(self._words, raw, available)
+        return exact + wider
+
+
 class LocalMenu:
     """Build once per published menu revision. Discard on restaurant changes."""
 
@@ -58,6 +78,7 @@ class LocalMenu:
         # The bytes are verified before any native parser sees them. Pass exactly
         # those, without reopening a path or loading external tensor files.
         self._names = names
+        self._words = MenuWords(names)
         import numpy as np
         import onnxruntime as ort
         from tokenizers import Tokenizer
@@ -86,26 +107,17 @@ class LocalMenu:
             raise ValueError("Invalid model output")
         return vector / norm
 
-    def suggest(self, raw: str | bytes) -> tuple[int, ...]:
-        proposal = parse_proposal(raw)
-        if not isinstance(proposal, MenuLookup):
-            raise ValueError("Only menu lookups are accepted")
-        # A dish name cannot establish ingredient or dietary safety.
-        # Decline common restrictions even if the model ranks a close match.
-        if re.search(r"\b(?:no|not|never|without|except|avoid|exclude|excluding|"
-                     r"allerg\w*|intoleran\w*|free|vegan|vegetarian|halal|kosher|"
-                     r"safe|contains?|don['?]?t|can['?]?t|cannot)\b", proposal.query, re.I):
-            return ()
-        # Do not substitute a different dish on embedding similarity alone.
-        # Keep concrete words from the request, ignoring only connecting words.
-        words = set(re.findall(r"\w+", proposal.query.casefold()))
-        words -= {"a", "an", "the", "with", "from", "and", "of", "some", "please"}
-        if not words:
-            return ()
+    def suggest(self, raw: str | bytes,
+                available: Collection[int] | None = None) -> tuple[int, ...]:
+        """Up to three positions, or () if the request does not identify a dish.
+
+        available holds the positions that can be ordered now, from the caller's
+        own records. None means unknown: the result then says nothing about stock.
+        """
+        proposal, exact, wider = _candidates(self._words, raw, available)
+        found = exact + wider
+        if len(found) < 2:
+            return found
+        # The model only orders dishes that the word rules already accepted.
         scores = self._menu @ self._encode(proposal.query)
-        ranked = sorted(range(len(scores)), key=lambda i: -float(scores[i]))
-        # Experimental similarity floor. This is not a confidence score.
-        return tuple(
-            i for i in ranked if scores[i] >= 0.50
-            and words.issubset(re.findall(r"\w+", self._names[i].casefold()))
-        )[:3]
+        return tuple(sorted(found, key=lambda i: (i not in exact, -float(scores[i]))))

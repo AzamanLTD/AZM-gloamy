@@ -72,9 +72,20 @@ python -I -B -m unittest discover -s integrations/proposals -t integrations
 
 ## Optional local menu suggestions
 
-The separate local_menu module ranks the current published dish names on CPU. Build a LocalMenu for one menu revision, pass raw menu_lookup JSON to suggest, and discard the index on any change of restaurant, branch or menu. Results are up to three positions in the original sequence. They are unverified suggestions. Never infer ingredients, allergy safety, price or availability, and never automatically order a result. The English filter for common restrictions is deliberately conservative and incomplete.
+The separate local_menu module ranks the current published dish names on CPU. Build a LocalMenu for one menu revision, pass raw menu_lookup JSON to suggest, and discard the index on any change of restaurant, branch or menu. Results are up to three positions in the original sequence. They are unverified suggestions. Never infer ingredients, allergy safety, price or availability, and never automatically order a result.
 
-The optional test uses onnxruntime 1.32.0, tokenizers 1.0.0 and numpy 2.5.5. Set MENU_MODEL_DIR to a local directory with the pinned all-MiniLM-L6-v2 quantized model as model.onnx and its tokenizer.json, then run the same unittest command. Both byte streams must match the sizes and hashes in local_menu.py. No weights are distributed here. The adapter does not download files. A missing or rejected pack should leave ordinary menu search available. The experimental similarity cutoff is not a quality guarantee.
+For devices without the optional model, construct `BasicMenu(dish_names)` from the same local_menu module. Both implementations accept `suggest(raw, available=positions)` and enforce the same restrictions and ambiguity limits. BasicMenu puts exact matches first and keeps published order within each group. It requires only the standard library. Rebuild it whenever the menu changes. A missing availability set means that stock is unknown.
+
+The rules in menu_match.py decide which dishes qualify; the model only orders them. An empty result means "show ordinary menu search", not "the restaurant does not have it".
+
+- Every word of the request must be in the dish name, apart from connecting words and common openings such as "can I get". Plurals, accents and apostrophes are folded. In words of five letters or more, one missing, doubled or swapped letter is accepted if it points to one word on the menu. No synonym or similar dish is offered.
+- An exact name comes first. If more than three dishes match, only an exact name is returned; otherwise the request is too vague and the result is empty.
+- Requests that mention an allergy, diet, exclusion or health claim are declined, even if a dish name contains the same words. A dish whose name rules something out, such as "Burger without cheese", is never suggested, because a request for "cheese burger" would match it.
+- Pass `available`, the positions that can be ordered now, to `suggest` to leave out the others. A dish named exactly but unavailable is not replaced by a similar one. Without it, the result says nothing about stock.
+
+The word lists are English and incomplete. A result never means that a dish suits an allergy or diet: "peanut stew" finds a dish by name, and a dish without "peanut" in its name can still contain it. If the original request was rephrased before it reached this module, a restriction may already be lost, so the caller must check the original wording.
+
+The optional test uses onnxruntime 1.32.0, tokenizers 1.0.0 and numpy 2.5.5. Set MENU_MODEL_DIR to a local directory with the pinned all-MiniLM-L6-v2 quantized model as model.onnx and its tokenizer.json, then run the same unittest command. Both byte streams must match the sizes and hashes in local_menu.py. No weights are distributed here. The adapter does not download files. A missing or rejected pack should leave ordinary menu search available.
 
 ## Offline model pack
 
