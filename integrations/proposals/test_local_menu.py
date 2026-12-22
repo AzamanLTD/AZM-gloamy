@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from .local_menu import LocalMenu
+from .model_pack import install_pack, installed_pack, remove_packs
 from .proposal_validator import ProposalRejected
 
 
@@ -23,8 +24,16 @@ class LocalMenuTest(unittest.TestCase):
 
     @unittest.skipUnless(os.getenv("MENU_MODEL_DIR"), "Optional local model pack")
     def test_local_pack(self):
-        menu = LocalMenu(Path(os.environ["MENU_MODEL_DIR"]),
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        store = Path(folder.name)
+        active = install_pack(Path(os.environ["MENU_MODEL_DIR"]), store)
+        self.assertEqual(installed_pack(store), active)
+        menu = LocalMenu(active,
                          ["Chicken fried rice", "Light soup", "Grilled fish", "Mango juice", "Peanut stew"])
+        remove_packs(store)
+        self.assertIsNone(installed_pack(store))
+        # A session already loaded into memory stays usable after removal.
         def ask(q):
             return menu.suggest(json.dumps({"kind":"menu_lookup","query":q,"version":1}))
         for index, name in enumerate(["fried rice", "light soup", "grilled fish", "mango juice"]):

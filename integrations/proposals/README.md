@@ -75,3 +75,41 @@ python -I -B -m unittest discover -s integrations/proposals -t integrations
 The separate local_menu module ranks the current published dish names on CPU. Build a LocalMenu for one menu revision, pass raw menu_lookup JSON to suggest, and discard the index on any change of restaurant, branch or menu. Results are up to three positions in the original sequence. They are unverified suggestions. Never infer ingredients, allergy safety, price or availability, and never automatically order a result. The English filter for common restrictions is deliberately conservative and incomplete.
 
 The optional test uses onnxruntime 1.32.0, tokenizers 1.0.0 and numpy 2.5.5. Set MENU_MODEL_DIR to a local directory with the pinned all-MiniLM-L6-v2 quantized model as model.onnx and its tokenizer.json, then run the same unittest command. Both byte streams must match the sizes and hashes in local_menu.py. No weights are distributed here. The adapter does not download files. A missing or rejected pack should leave ordinary menu search available. The experimental similarity cutoff is not a quality guarantee.
+
+## Offline model pack
+
+The separate model_pack module keeps the pack used by local_menu in a folder that the application manages. It uses only the Python standard library, makes no network request and runs nothing from the pack.
+
+```python
+from pathlib import Path
+
+from proposals.local_menu import LocalMenu
+from proposals.model_pack import install_pack, installed_pack, remove_packs
+
+store = Path("application-data/menu-packs")
+install_pack(Path("local-folder-with-the-pack"), store)  # raises if unusable
+
+folder = installed_pack(store)
+menu = LocalMenu(folder, dish_names) if folder else None  # None: ordinary search
+
+remove_packs(store)
+```
+
+- **Install** reads both files, checks them against the sizes and hashes in local_menu.py, and only then touches the store. It writes the checked bytes to a temporary folder, checks the copy and renames it into place. Any other file in the source folder is ignored. A failed install raises `ValueError` or `OSError`.
+- **Update** means running a release of this code that pins a different pack and installing that pack. Each pack has its own folder, so a rejected or interrupted update leaves the previous one intact, and returning to the previous release finds its pack again. The new release cannot use the old pack; until its own pack is installed, `installed_pack` returns `None`.
+- **Repair** is an ordinary install over a damaged pack. The damaged folder is replaced only after a verified copy is ready.
+- **Remove** deletes all managed packs and temporary folders, and keeps the store folder and everything else in it. It can be repeated. If a managed folder is a link or contains an unexpected file, it raises `ValueError` before deleting anything, so that a person can look.
+
+Treat any exception from these functions as "no local suggestions" and leave ordinary menu search available.
+
+### Limitations
+
+- A pack cannot be changed without changing the code. This is deliberate: a hash supplied beside a file detects damage but does not show who made it.
+- Hashes show that the files are the expected ones. They do not show that the model gives good suggestions, or that the native libraries that read it are free of faults.
+- Run one install or removal at a time for each store. There is no lock. Overlapping calls can make one another fail or remove a pack just installed, but cannot make an altered pack pass the check in `LocalMenu`.
+- Old packs stay until `remove_packs` is called, at about 23 MB each. An update therefore needs room for both packs, and an install holds one pack in memory.
+- A process killed during installation can leave a temporary folder. The next install or removal deletes it. If it is killed at the moment of a repair, the damaged pack may be gone and must be installed again.
+- After a power failure a new pack may be missing or incomplete, depending on the disk. It is then reported as not installed.
+- The store must be a folder that only the application can write to. The checks for links prevent accidents, not an attacker who can change the store during a removal. Deletion is ordinary, not secure erasure.
+- Removal recognises only the file names pinned by the running release. If a later release renames a file, remove the old pack before updating.
+- A menu that is already loaded keeps working from memory after its pack is removed.

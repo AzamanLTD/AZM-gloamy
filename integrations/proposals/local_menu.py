@@ -9,6 +9,14 @@ from typing import Sequence
 
 from .proposal_validator import MenuLookup, parse_proposal
 
+# The only pack this code accepts: file name -> (size in bytes, SHA-256).
+PACK_FILES = {
+    "tokenizer.json": (466247,
+        "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037"),
+    "model.onnx": (23046789,
+        "b941bf19f1f1283680f449fa6a7336bb5600bdcd5f84d10ddc5cd72218a0fd21"),
+}
+
 
 def _verified(path: Path, size: int, digest: str) -> bytes:
     with path.open("rb") as stream:
@@ -29,10 +37,8 @@ class LocalMenu:
             raise ValueError("Invalid dish name")
         # Verify before invoking any native parser. Pass exactly the verified
         # bytes, without reopening the path or loading external tensor files.
-        tokenizer = _verified(directory / "tokenizer.json", 466247,
-            "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037")
-        weights = _verified(directory / "model.onnx", 23046789,
-            "b941bf19f1f1283680f449fa6a7336bb5600bdcd5f84d10ddc5cd72218a0fd21")
+        tokenizer = _verified(directory / "tokenizer.json", *PACK_FILES["tokenizer.json"])
+        weights = _verified(directory / "model.onnx", *PACK_FILES["model.onnx"])
         import numpy as np
         import onnxruntime as ort
         from tokenizers import Tokenizer
