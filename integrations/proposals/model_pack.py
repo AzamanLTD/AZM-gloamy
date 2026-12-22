@@ -1,0 +1,150 @@
+"""Offline install, lookup and removal of the pack pinned in local_menu.
+
+Each pack lives in its own folder, named after the pinned sizes and hashes.
+There is no "active" pointer to corrupt: the active pack is the folder that the
+running code names, and a different pack never shares its files.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import stat
+from hashlib import sha256
+from pathlib import Path
+
+from . import local_menu
+
+_PACK = "menu-pack-"
+_TEMP = "menu-pack-tmp-"
+_MANAGED = re.compile(r"menu-pack-(?:tmp-)?[0-9a-f]{16}")
+
+
+def _pack_path(store: Path) -> Path:
+    pins = repr(sorted(local_menu.PACK_FILES.items()))
+    return store / (_PACK + sha256(pins.encode()).hexdigest()[:16])
+
+
+def _temp_path(store: Path) -> Path:
+    return store / (_TEMP + secrets.token_hex(8))
+
+
+def _require_removable(folder: Path) -> None:
+    """Refuse links and unknown content, so nothing else is ever deleted."""
+    info = os.lstat(folder)
+    # Windows junctions look like ordinary folders except for this attribute.
+    reparse = getattr(info, "st_file_attributes", 0) & 0x400
+    if not stat.S_ISDIR(info.st_mode) or reparse:
+        raise ValueError(f"Not a managed pack folder: {folder.name}")
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if (entry.name not in local_menu.PACK_FILES
+                    or not entry.is_file(follow_symlinks=False)):
+                raise ValueError(f"Unexpected content in {folder.name}")
+
+
+def _discard(folder: Path) -> None:
+    """Rename first, so an interrupted deletion never leaves half a pack."""
+    _require_removable(folder)
+    doomed = _temp_path(folder.parent)
+    os.rename(folder, doomed)
+    for name in local_menu.PACK_FILES:
+        (doomed / name).unlink(missing_ok=True)
+    doomed.rmdir()
+
+
+def _discard_quietly(folder: Path) -> None:
+    """Leftovers cost disk space only. remove_packs reports what stays."""
+    try:
+        _discard(folder)
+    except (OSError, ValueError):
+        pass
+
+
+def _managed(store: Path) -> list[Path]:
+    try:
+        return sorted(p for p in store.iterdir() if _MANAGED.fullmatch(p.name))
+    except FileNotFoundError:
+        return []
+
+
+def _is_intact(folder: Path) -> bool:
+    """False means missing or altered. Other read errors are raised, because a
+    pack that is merely locked or unreadable must not be treated as damaged."""
+    try:
+        for name, pin in local_menu.PACK_FILES.items():
+            local_menu._verified(folder / name, *pin)
+    except (FileNotFoundError, ValueError):
+        return False
+    return True
+
+
+def installed_pack(store: Path) -> Path | None:
+    """The folder to give LocalMenu, or None if no intact pack is installed."""
+    folder = _pack_path(store)
+    return folder if _is_intact(folder) else None
+
+
+def install_pack(source: Path, store: Path) -> Path:
+    """Copy the pinned pack from a local folder into store.
+
+    The source is verified in full before store is touched. Raises ValueError
+    or OSError on failure and leaves every installed pack as it was.
+    """
+    contents = {}
+    for name, pin in local_menu.PACK_FILES.items():
+        # Opening a named pipe would wait forever.
+        if not (source / name).is_file():
+            raise ValueError(f"Missing model file: {name}")
+        contents[name] = local_menu._verified(source / name, *pin)
+
+    store.mkdir(parents=True, exist_ok=True)
+    for leftover in _managed(store):
+        if leftover.name.startswith(_TEMP):
+            _discard_quietly(leftover)
+
+    target = _pack_path(store)
+    if _is_intact(target):
+        return target
+    staged = _temp_path(store)
+    staged.mkdir()
+    try:
+        for name, data in contents.items():
+            # Write the verified bytes. The source is never opened again.
+            with (staged / name).open("xb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        if not _is_intact(staged):
+            raise OSError("The staged model pack could not be read back")
+        damaged = None
+        if os.path.lexists(target):
+            _require_removable(target)
+            damaged = _temp_path(store)
+            os.rename(target, damaged)
+        try:
+            os.rename(staged, target)
+        except OSError:
+            if damaged is not None:
+                os.rename(damaged, target)
+            raise
+    except BaseException:
+        _discard_quietly(staged)
+        raise
+    if damaged is not None:
+        _discard_quietly(damaged)
+    return target
+
+
+def remove_packs(store: Path) -> None:
+    """Remove every managed pack and leftover. Safe to repeat.
+
+    Other files in store, and store itself, are kept. If any managed folder
+    holds something unexpected, raises ValueError before removing anything.
+    """
+    folders = _managed(store)
+    for folder in folders:
+        _require_removable(folder)
+    for folder in folders:
+        _discard(folder)
