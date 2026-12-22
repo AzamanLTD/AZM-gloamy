@@ -3,12 +3,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from . import local_menu, model_pack
-from .model_pack import install_pack, installed_pack, remove_packs
+from . import local_menu, model_pack, store_lock
+from .model_pack import install_pack, installed_pack, open_menu, remove_packs
 from .store_lock import LOCK_NAME
 
 FIRST = {"tokenizer.json": b"tokenizer one", "model.onnx": b"weights one"}
@@ -29,6 +31,36 @@ def write(folder, files):
 def snapshot(folder):
     return {p.relative_to(folder).as_posix(): p.read_bytes() if p.is_file() else None
             for p in folder.rglob("*")}
+
+
+@contextmanager
+def fake_libraries(on_step=lambda step: None):
+    """Replace the model libraries. Yields the bytes that reach the parsers."""
+    parsed = {}
+
+    def from_str(text):
+        on_step("tokenizer")
+        parsed["tokenizer.json"] = text.encode()
+        return mock.Mock()
+
+    def session(weights, options, providers):
+        on_step("session")
+        parsed["model.onnx"] = weights
+        return mock.Mock(get_inputs=lambda: [])
+
+    def encode(menu, text):
+        on_step("inference")
+        return text
+
+    modules = {
+        "numpy": SimpleNamespace(stack=list),
+        "onnxruntime": SimpleNamespace(SessionOptions=SimpleNamespace,
+                                       InferenceSession=session),
+        "tokenizers": SimpleNamespace(Tokenizer=SimpleNamespace(from_str=from_str)),
+    }
+    with (mock.patch.dict(sys.modules, modules),
+          mock.patch.object(local_menu.LocalMenu, "_encode", encode)):
+        yield parsed
 
 
 class ModelPackTest(unittest.TestCase):
@@ -103,6 +135,21 @@ class ModelPackTest(unittest.TestCase):
         self.assert_intact(SECOND)
         self.use(FIRST)
         self.assert_intact(FIRST)
+
+    def test_rename_retries_only_transient_windows_errors_with_a_limit(self):
+        busy = PermissionError("busy")
+        busy.winerror = 5
+        with (mock.patch.object(model_pack.time, "sleep") as wait,
+              mock.patch.object(os, "rename", side_effect=[busy, None]) as rename):
+            model_pack._rename(Path("old"), Path("new"))
+            self.assertEqual(rename.call_count, 2)
+            wait.assert_called_once()
+        for error, attempts in ((busy, 5), (PermissionError("refused"), 1)):
+            with (mock.patch.object(model_pack.time, "sleep"),
+                  mock.patch.object(os, "rename", side_effect=error) as rename):
+                with self.assertRaises(PermissionError):
+                    model_pack._rename(Path("old"), Path("new"))
+                self.assertEqual(rename.call_count, attempts)
 
     def test_failed_write_or_rename_keeps_the_previous_pack(self):
         install_pack(self.source, self.store)
@@ -262,3 +309,99 @@ class ModelPackTest(unittest.TestCase):
         (folder / "model.onnx").write_bytes(b"weights 0ne")
         with self.assertRaisesRegex(ValueError, "Unrecognised"):
             local_menu.LocalMenu(folder, ["Rice"])
+
+    def test_open_menu_loads_the_same_bytes_as_a_direct_load(self):
+        folder = install_pack(self.source, self.store)
+        for load in (lambda: open_menu(self.store, ["Rice", "Soup"]),
+                     lambda: local_menu.LocalMenu(folder, ["Rice", "Soup"])):
+            with fake_libraries() as parsed:
+                menu = load()
+            self.assertIsInstance(menu, local_menu.LocalMenu)
+            self.assertEqual(parsed, FIRST)
+            self.assertEqual(menu._menu, ["Rice", "Soup"])
+
+    def test_open_menu_without_an_intact_pack_never_reaches_a_parser(self):
+        with fake_libraries() as parsed:
+            self.assertIsNone(open_menu(self.store, ["Rice"]))
+            self.assertFalse(self.store.exists())
+            folder = install_pack(self.source, self.store)
+            self.use(SECOND)
+            self.assertIsNone(open_menu(self.store, ["Rice"]))
+            self.use(FIRST)
+            for damage in (lambda p: p.write_bytes(b"weights 0ne"), Path.unlink):
+                damage(folder / "model.onnx")
+                self.assertIsNone(open_menu(self.store, ["Rice"]))
+        self.assertEqual(parsed, {})
+
+    def test_open_menu_refuses_a_bad_menu_before_using_the_store(self):
+        install_pack(self.source, self.store)
+        with mock.patch.object(model_pack, "exclusive", side_effect=AssertionError):
+            for names in ([], [""], ["a"] * 257, "Rice"):
+                with self.subTest(len(names)), self.assertRaises(ValueError):
+                    open_menu(self.store, names)
+
+    def test_open_menu_reports_an_unreadable_pack(self):
+        install_pack(self.source, self.store)
+        with mock.patch.object(local_menu, "_verified", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                open_menu(self.store, ["Rice"])
+
+    def test_pack_can_be_removed_or_repaired_at_every_step_of_loading(self):
+        def remove(folder):
+            remove_packs(self.store)
+
+        def repair(folder):
+            (folder / "model.onnx").write_bytes(b"damaged")
+            install_pack(self.source, self.store)
+
+        for step in ("tokenizer", "session", "inference"):
+            for change, remains in ((remove, False), (repair, True)):
+                with self.subTest(step, change=change.__name__):
+                    folder = install_pack(self.source, self.store)
+                    reached = []
+
+                    def interfere(current):
+                        if current == step:
+                            reached.append(step)
+                            change(folder)
+
+                    # Without any waiting, this fails if the lock is still held.
+                    with mock.patch.object(store_lock, "WAIT_SECONDS", 0):
+                        with fake_libraries(interfere) as parsed:
+                            menu = open_menu(self.store, ["Rice"])
+                    self.assertEqual(reached, [step])
+                    self.assertEqual(parsed, FIRST)
+                    self.assertEqual(menu._menu, ["Rice"])
+                    self.assertEqual(installed_pack(self.store) is not None, remains)
+
+    def test_pack_cannot_be_removed_between_reading_its_files(self):
+        install_pack(self.source, self.store)
+        verified, blocked = local_menu._verified, []
+
+        def interfere(path, size, digest):
+            data = verified(path, size, digest)
+            with self.assertRaises(TimeoutError):
+                remove_packs(self.store)
+            blocked.append(path.name)
+            return data
+
+        with (mock.patch.object(store_lock, "WAIT_SECONDS", 0),
+              mock.patch.object(local_menu, "_verified", interfere),
+              fake_libraries() as parsed):
+            open_menu(self.store, ["Rice"])
+        self.assertEqual(blocked, list(FIRST))
+        self.assertEqual(parsed, FIRST)
+
+    def test_library_failure_is_reported_and_leaves_the_pack_usable(self):
+        install_pack(self.source, self.store)
+
+        def fail(step):
+            raise RuntimeError(step)
+
+        with fake_libraries(fail), self.assertRaisesRegex(RuntimeError, "tokenizer"):
+            open_menu(self.store, ["Rice"])
+        with (mock.patch.dict(sys.modules, {"onnxruntime": None}),
+              self.assertRaises(ImportError)):
+            open_menu(self.store, ["Rice"])
+        with mock.patch.object(store_lock, "WAIT_SECONDS", 0):
+            self.assert_intact(FIRST)

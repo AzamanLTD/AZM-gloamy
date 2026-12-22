@@ -26,32 +26,51 @@ def _verified(path: Path, size: int, digest: str) -> bytes:
     return data
 
 
+def read_pack(directory: Path) -> dict[str, bytes]:
+    """Read the pinned files into memory and check them. Parses nothing."""
+    return {name: _verified(directory / name, *pin) for name, pin in PACK_FILES.items()}
+
+
+def checked_names(names: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(names, (str, bytes)) or not 1 <= len(names) <= 256:
+        raise ValueError("Expected a menu of 1 to 256 dishes")
+    names = tuple(names)
+    if any(type(n) is not str or not 1 <= len(n.strip()) <= 120 for n in names):
+        raise ValueError("Invalid dish name")
+    return names
+
+
 class LocalMenu:
     """Build once per published menu revision. Discard on restaurant changes."""
 
     def __init__(self, directory: Path, names: Sequence[str]):
-        if isinstance(names, (str, bytes)) or not 1 <= len(names) <= 256:
-            raise ValueError("Expected a menu of 1 to 256 dishes")
-        self._names = tuple(names)
-        if any(type(n) is not str or not 1 <= len(n.strip()) <= 120 for n in self._names):
-            raise ValueError("Invalid dish name")
-        # Verify before invoking any native parser. Pass exactly the verified
-        # bytes, without reopening the path or loading external tensor files.
-        tokenizer = _verified(directory / "tokenizer.json", *PACK_FILES["tokenizer.json"])
-        weights = _verified(directory / "model.onnx", *PACK_FILES["model.onnx"])
+        names = checked_names(names)
+        self._load(read_pack(directory), names)
+
+    @classmethod
+    def _from_verified(cls, contents: dict[str, bytes], names: tuple[str, ...]) -> LocalMenu:
+        """Only for the results of read_pack and checked_names."""
+        menu = cls.__new__(cls)
+        menu._load(contents, names)
+        return menu
+
+    def _load(self, contents: dict[str, bytes], names: tuple[str, ...]) -> None:
+        # The bytes are verified before any native parser sees them. Pass exactly
+        # those, without reopening a path or loading external tensor files.
+        self._names = names
         import numpy as np
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
         self._np = np
-        tok = Tokenizer.from_str(tokenizer.decode("utf-8"))
+        tok = Tokenizer.from_str(contents["tokenizer.json"].decode("utf-8"))
         tok.padding = None
         self._tokenizer = tok.compile()
         options = ort.SessionOptions()
         options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
         self._session = ort.InferenceSession(
-            weights, options, providers=["CPUExecutionProvider"])
+            contents["model.onnx"], options, providers=["CPUExecutionProvider"])
         self._inputs = {field.name for field in self._session.get_inputs()}
         self._menu = np.stack([self._encode(name) for name in self._names])
 

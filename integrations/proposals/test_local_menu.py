@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from .local_menu import LocalMenu
-from .model_pack import install_pack, installed_pack, remove_packs
+from .model_pack import install_pack, installed_pack, open_menu, remove_packs
 from .proposal_validator import ProposalRejected
 
 
@@ -29,8 +29,10 @@ class LocalMenuTest(unittest.TestCase):
         store = Path(folder.name)
         active = install_pack(Path(os.environ["MENU_MODEL_DIR"]), store)
         self.assertEqual(installed_pack(store), active)
-        menu = LocalMenu(active,
-                         ["Chicken fried rice", "Light soup", "Grilled fish", "Mango juice", "Peanut stew"])
+        names = ["Chicken fried rice", "Light soup", "Grilled fish", "Mango juice", "Peanut stew"]
+        direct = LocalMenu(active, names)
+        menu = open_menu(store, names)
+        self.assertTrue((menu._menu == direct._menu).all())
         remove_packs(store)
         self.assertIsNone(installed_pack(store))
         # A session already loaded into memory stays usable after removal.
